@@ -326,15 +326,16 @@ class DepthEstimator:
         logger.info("MiDaS loaded in %.0f ms on %s", elapsed, self._device)
 
         # Warm-up: force CUDA kernel compilation before real frames arrive
-        logger.info("Warming up MiDaS on GPU …")
-        dummy = np.zeros((480, 640, 3), dtype=np.uint8)
-        for _ in range(3):
-            self.estimate(dummy)
-        self._last_result = None
-        self._call_count = 0
-        self._out_h = 0
-        self._out_w = 0
-        logger.info("MiDaS warm-up complete.")
+        if self._device.type == "cuda":
+            logger.info("Warming up MiDaS on GPU …")
+            dummy = np.zeros((480, 640, 3), dtype=np.uint8)
+            for _ in range(3):
+                self.estimate(dummy)
+            self._last_result = None
+            self._call_count = 0
+            self._out_h = 0
+            self._out_w = 0
+            logger.info("MiDaS warm-up complete.")
 
     @staticmethod
     def _compute_stats(depth_map: np.ndarray) -> Dict[str, float]:

@@ -110,6 +110,7 @@ class SystemLogger:
         scorer_serializer,
         decision_serializer,
         extra: Optional[Dict] = None,
+        frame_state: Optional[Any] = None,
     ) -> None:
         """
         Enqueue a complete per-frame log record.
@@ -137,6 +138,11 @@ class SystemLogger:
             "reason": decision.reason,
             "stability": stability_metrics,
         }
+        if frame_state is not None:
+            if hasattr(frame_state, "to_dict"):
+                record["frame_state"] = frame_state.to_dict()
+            elif isinstance(frame_state, dict):
+                record["frame_state"] = frame_state
         if extra:
             record["extra"] = extra
 

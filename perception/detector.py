@@ -28,6 +28,12 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
+try:
+    from ultralytics.cfg import DEFAULT_CFG_DICT as _U_CFG_DICT
+    _ULTRALYTICS_SUPPORTS_QUANTIZE = "quantize" in _U_CFG_DICT
+except Exception:
+    _ULTRALYTICS_SUPPORTS_QUANTIZE = False
+
 logger = logging.getLogger(__name__)
 
 
@@ -119,6 +125,34 @@ class YOLODetector:
         self.persistence_frames: int  = cfg.get("persistence_frames", 3)
         self.duplicate_iou_thresh: float = cfg.get("duplicate_iou_threshold", 0.70)
 
+        # Resolve model and engine paths relative to project root if relative
+        model_path = Path(self.model_name)
+        if not model_path.is_absolute() and not model_path.exists():
+            project_root = Path(__file__).resolve().parent.parent
+            candidate = project_root / model_path
+            if candidate.exists():
+                self.model_name = str(candidate)
+
+        engine_path = Path(self.engine_path)
+        if not engine_path.is_absolute() and not engine_path.exists():
+            project_root = Path(__file__).resolve().parent.parent
+            candidate = project_root / engine_path
+            if candidate.exists():
+                self.engine_path = str(candidate)
+            else:
+                self.engine_path = str(project_root / engine_path)
+
+        # Check CUDA availability and fallback to CPU if needed
+        import torch
+        if self.device_str == "cuda" and not torch.cuda.is_available():
+            logger.info("CUDA not available — falling back to CPU for YOLO.")
+            self.device_str = "cpu"
+            self.half = False
+            self.use_tensorrt = False
+        elif self.device_str == "cpu":
+            self.half = False
+            self.use_tensorrt = False
+
         # Nav class filter (resolved from model.names after load)
         self._nav_class_names: List[str] = [
             s.lower() for s in cfg.get("nav_class_names", [])
@@ -154,16 +188,17 @@ class YOLODetector:
 
         t0 = time.perf_counter()
 
+        prec_kwargs = self._get_precision_kwargs()
         results = self._model.predict(
             source=frame,
             conf=min(self.conf_thresh, 0.25),   # low base; class thresholds filter later
             iou=self.nms_thresh,
             imgsz=self.imgsz,
             device=self.device_str,
-            half=self.half and not self._using_engine,  # engine handles half internally
             verbose=False,
             classes=self._resolved_classes,
             stream=False,
+            **prec_kwargs,
         )
 
         inference_ms = (time.perf_counter() - t0) * 1000.0
@@ -268,8 +303,8 @@ class YOLODetector:
 
         # ── Load .pt and export to TRT if needed ─────────────────────
         if self._model is None:
-            logger.info("Loading YOLO model: %s (half=%s, imgsz=%d)",
-                        self.model_name, self.half, self.imgsz)
+            logger.info("Loading YOLO model: %s (half=%s, imgsz=%d, device=%s)",
+                        self.model_name, self.half, self.imgsz, self.device_str)
             self._model = YOLO(self.model_name)
 
             if self.device_str == "cuda" and torch.cuda.is_available():
@@ -288,11 +323,12 @@ class YOLODetector:
                         "Exporting to TensorRT engine: %s  (one-time, ~60s) …", engine_path
                     )
                     try:
+                        export_prec = {"quantize": 16} if _ULTRALYTICS_SUPPORTS_QUANTIZE else {"half": True}
                         self._model.export(
                             format="engine",
-                            half=True,
                             imgsz=self.imgsz,
                             device=0,
+                            **export_prec,
                         )
                         # Ultralytics saves engine next to the .pt file
                         candidate = Path(self.model_name).with_suffix(".engine")
@@ -451,6 +487,21 @@ class YOLODetector:
         except Exception:
             pass
 
+    def _get_precision_kwargs(self) -> dict:
+        """
+        Return version-compatible precision arguments for model.predict().
+
+        Ultralytics >= 8.3/8.4 unified 'half' and 'int8' under 'quantize':
+          - quantize=16 maps directly to fp16=True on CUDA in BasePredictor.setup_model
+          - quantize=None maps to FP32 / normal precision (default on CPU)
+        Calling 'half=...' in newer Ultralytics emits a continuous deprecation warning.
+        On older Ultralytics versions lacking 'quantize', we fall back to 'half=...'.
+        """
+        use_fp16 = bool(self.half and not self._using_engine)
+        if _ULTRALYTICS_SUPPORTS_QUANTIZE:
+            return {"quantize": 16 if use_fp16 else None}
+        return {"half": use_fp16}
+
     def _warmup(self) -> None:
         """Warm up CUDA / TRT kernels with 3 dummy frames."""
         if self.device_str != "cuda":
@@ -460,14 +511,15 @@ class YOLODetector:
             if not torch.cuda.is_available():
                 return
             dummy = np.zeros((self.imgsz, self.imgsz, 3), dtype=np.uint8)
+            prec_kwargs = self._get_precision_kwargs()
             for _ in range(3):
                 self._model.predict(
                     source=dummy,
                     conf=self.conf_thresh,
                     imgsz=self.imgsz,
                     device=self.device_str,
-                    half=self.half and not self._using_engine,
                     verbose=False,
+                    **prec_kwargs,
                 )
             logger.info("Detector warm-up complete (TRT=%s).", self._using_engine)
         except Exception as exc:

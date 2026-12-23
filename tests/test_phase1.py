@@ -444,4 +444,7 @@ def test_renderer_with_reversing_guidelines_and_hud():
     # 4-panel composite: 2x height and 2x width plus bottom disclaimer bar
     assert composite.shape[0] >= 240 * 2
     assert composite.shape[1] == 320 * 2
+    assert renderer.last_frame is composite
+    assert renderer.get_last_frame() is composite
+
 

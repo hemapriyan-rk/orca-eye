@@ -44,6 +44,7 @@ class SpatialEntity:
     depth_confidence: float = 1.0
     depth_valid: bool = True
     navigation_relevance: float = 0.5                  # [0.0, 1.0] priority for navigation
+    camera_id: str = "CAM0"
 
 
 def create_spatial_entities(
@@ -53,6 +54,7 @@ def create_spatial_entities(
     frame_w: int,
     frame_h: int,
     hfov_deg: float = 65.0,
+    camera_id: str = "CAM0",
 ) -> List[SpatialEntity]:
     """
     Construct unified SpatialEntity instances from active tracks and depth.
@@ -133,6 +135,7 @@ def create_spatial_entities(
             depth_confidence=round(dist_conf, 3),
             depth_valid=depth_valid,
             navigation_relevance=round(nav_relevance, 3),
+            camera_id=camera_id,
         )
         entities.append(entity)
 

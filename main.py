@@ -27,9 +27,10 @@ import math
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Optional, Union
 
 import cv2
+import numpy as np
 import yaml
 
 # ---------------------------------------------------------------------------
@@ -42,6 +43,46 @@ logging.basicConfig(
 )
 logger = logging.getLogger("orca_eye")
 
+PROJECT_ROOT = Path(__file__).resolve().parent
+
+
+# ---------------------------------------------------------------------------
+# Path resolution helper
+# ---------------------------------------------------------------------------
+
+def resolve_path(path_val: Union[str, Path, int], base_dir: Optional[Path] = None) -> Union[str, Path, int]:
+    """
+    Robustly resolves a path value against project root or specified base directory.
+    - If path_val is an int or numeric string (webcam index), returns int.
+    - If path_val is an RTSP/HTTP URL, returns string as-is.
+    - If path_val is an absolute path, returns normalized path string if exists or as-is.
+    - If path_val is a relative path, checks current directory first, then base_dir / PROJECT_ROOT.
+    """
+    if base_dir is None:
+        base_dir = PROJECT_ROOT
+
+    if isinstance(path_val, int):
+        return path_val
+    if isinstance(path_val, str) and path_val.strip().isdigit():
+        return int(path_val.strip())
+    if isinstance(path_val, str) and (
+        path_val.startswith("http://") or path_val.startswith("https://") or path_val.startswith("rtsp://")
+    ):
+        return path_val
+
+    p = Path(path_val)
+    if p.is_absolute():
+        return str(p)
+
+    # Relative path resolution: check cwd, then base_dir
+    if p.exists():
+        return str(p.resolve())
+    candidate = base_dir / p
+    if candidate.exists():
+        return str(candidate.resolve())
+
+    return str(p)
+
 
 # ---------------------------------------------------------------------------
 # Config loader
@@ -49,13 +90,91 @@ logger = logging.getLogger("orca_eye")
 
 def load_config(config_path: str = "config.yaml") -> dict:
     cfg_path = Path(config_path)
+    if not cfg_path.is_absolute() and not cfg_path.exists():
+        candidate = PROJECT_ROOT / cfg_path
+        if candidate.exists():
+            cfg_path = candidate
+
     if not cfg_path.exists():
         logger.error("config.yaml not found at %s", cfg_path.resolve())
         sys.exit(1)
     with open(cfg_path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
     logger.info("Config loaded from %s", cfg_path.resolve())
+
+    # Resolve relative resource paths inside config
+    if "camera" in cfg and "source" in cfg["camera"]:
+        cfg["camera"]["source"] = resolve_path(cfg["camera"]["source"])
+
+    if "dual_camera" in cfg:
+        dc = cfg["dual_camera"]
+        if "cam0" in dc and "source" in dc["cam0"]:
+            dc["cam0"]["source"] = resolve_path(dc["cam0"]["source"])
+        if "cam1" in dc and "source" in dc["cam1"]:
+            dc["cam1"]["source"] = resolve_path(dc["cam1"]["source"])
+
+    if "detection" in cfg:
+        det = cfg["detection"]
+        if "model_path" in det:
+            det["model_path"] = resolve_path(det["model_path"])
+        if "engine_path" in det:
+            det["engine_path"] = resolve_path(det["engine_path"])
+
+    if "depth" in cfg and "model_path" in cfg["depth"]:
+        cfg["depth"]["model_path"] = resolve_path(cfg["depth"]["model_path"])
+
     return cfg
+
+
+# ---------------------------------------------------------------------------
+# Central Compute Device Resolution
+# ---------------------------------------------------------------------------
+
+def resolve_compute_device(cfg: dict, force_device: Optional[str] = None) -> str:
+    """
+    Centrally resolve and enforce compute device (CPU vs CUDA) across config sections.
+    Guarantees consistent device, FP16, and TensorRT settings for YOLO, MiDaS, and FreeSpace.
+    """
+    import torch
+
+    has_cuda = torch.cuda.is_available()
+    cfg_device = cfg.get("detection", {}).get("device", "cuda")
+    desired = (force_device or cfg_device).strip().lower()
+
+    if (desired == "cuda" or "cuda" in desired) and not has_cuda:
+        resolved_device = "cpu"
+        device_log = "CPU (CUDA unavailable)"
+    elif desired == "cpu":
+        resolved_device = "cpu"
+        device_log = "CPU"
+    elif has_cuda:
+        resolved_device = "cuda"
+        gpu_name = torch.cuda.get_device_name(0) if torch.cuda.device_count() > 0 else "GPU"
+        device_log = f"CUDA ({gpu_name})"
+    else:
+        resolved_device = "cpu"
+        device_log = "CPU"
+
+    logger.info("Resolved compute device: %s", device_log)
+
+    det_cfg = cfg.setdefault("detection", {})
+    depth_cfg = cfg.setdefault("depth", {})
+    fs_cfg = cfg.setdefault("freespace", {})
+
+    if resolved_device == "cpu":
+        det_cfg["device"] = "cpu"
+        det_cfg["half"] = False
+        det_cfg["use_tensorrt"] = False
+        depth_cfg["device"] = "cpu"
+        depth_cfg["half"] = False
+        fs_cfg["device"] = "cpu"
+    else:
+        det_cfg["device"] = "cuda"
+        # Preserve configured half precision and TensorRT for CUDA
+        depth_cfg["device"] = "cuda"
+        fs_cfg["device"] = "cuda"
+
+    return resolved_device
 
 
 # ---------------------------------------------------------------------------
@@ -63,11 +182,10 @@ def load_config(config_path: str = "config.yaml") -> dict:
 # ---------------------------------------------------------------------------
 
 def setup_gpu(cfg: dict) -> None:
-    """Apply process-wide GPU settings from config."""
+    """Apply process-wide GPU settings from config if running on CUDA."""
     try:
         import torch
-        if not torch.cuda.is_available():
-            logger.warning("CUDA not available — running on CPU.")
+        if not torch.cuda.is_available() or cfg.get("detection", {}).get("device") == "cpu":
             return
         perf = cfg.get("performance", {})
         torch.backends.cudnn.benchmark     = perf.get("cudnn_benchmark", True)
@@ -179,7 +297,17 @@ class _FPSStats:
 # Pipeline runner
 # ---------------------------------------------------------------------------
 
-def run_pipeline(source, cfg: dict, evaluate: bool = False, max_frames: Optional[int] = None) -> None:
+def run_pipeline(
+    source,
+    cfg: dict,
+    evaluate: bool = False,
+    max_frames: Optional[int] = None,
+    start_frame: int = 0,
+    save_snapshot: Optional[str] = None,
+    frame_callback: Optional[Callable] = None,
+    save_video: Optional[Union[bool, str, Path]] = None,
+    goal: Optional[Any] = None,
+) -> Optional[np.ndarray]:
     """
     Full 13-stage ORCA EYE pipeline loop.
     YOLO + MiDaS run on parallel CUDA streams each frame.
@@ -205,7 +333,11 @@ def run_pipeline(source, cfg: dict, evaluate: bool = False, max_frames: Optional
     from navigation.camera_support import PerceptualSupportGate
     from navigation.camera_responsibility import CameraResponsibilityManager
     from navigation.audio_guidance import InstructionGenerator
+    from navigation.frame_state import build_stage_a_frame_state
+    from navigation.scene_memory import SceneMemoryManager
+    from navigation.goal_navigation import GoalNavigationManager, NavigationGoal, GoalType
     from visualization.renderer    import Renderer
+    from visualization.video_writer import NavigationVideoWriter
     from system_logging.logger     import SystemLogger
     from failure_analysis.detector import FailureDetector
     from evaluation.metrics        import MetricsCollector
@@ -269,11 +401,41 @@ def run_pipeline(source, cfg: dict, evaluate: bool = False, max_frames: Optional
 
     fps_stats  = _FPSStats(window=30)
     frame_id   = 0
+    scene_memory_manager = SceneMemoryManager(cfg)
+    goal_navigation_manager = GoalNavigationManager(cfg, goal=goal)
+
+    # Output video writer for Stage A pipeline (if enabled)
+    out_cfg = cfg.get("outputs", {})
+    output_dir = Path(out_cfg.get("output_dir", "outputs"))
+    video_writer: Optional[NavigationVideoWriter] = None
+
+    if save_video:
+        if isinstance(save_video, (str, Path)):
+            video_output_path = Path(save_video).resolve()
+        else:
+            video_output_path = (output_dir / f"stage_a_{session_id}.mp4").resolve()
+
+        cfg_fps = out_cfg.get("video_fps")
+        source_fps = camera.get_fps() if hasattr(camera, "get_fps") else 30.0
+        target_fps = float(cfg_fps) if cfg_fps else (source_fps if 10.0 <= source_fps <= 120.0 else 30.0)
+        codec = str(out_cfg.get("video_codec", "mp4v"))
+
+        video_writer = NavigationVideoWriter(
+            output_path=video_output_path,
+            fps=target_fps,
+            codec=codec,
+        )
 
     # Depth skip: run MiDaS every `depth_skip` frames, reuse last result in between
     depth_skip       = int(cfg.get("depth", {}).get("skip_frames", 4))
     _last_depth      = None
     _depth_frame_ctr = 0
+
+    frame_id = 0
+    if start_frame > 0 and hasattr(camera, "seek"):
+        if camera.seek(start_frame):
+            frame_id = start_frame
+    frames_processed = 0
 
     sys_logger.log_event("session_start", {
         "source": str(source), "resolution": [W, H], "session_id": session_id,
@@ -290,7 +452,8 @@ def run_pipeline(source, cfg: dict, evaluate: bool = False, max_frames: Optional
                 logger.info("Frame acquisition ended.")
                 break
             frame_id += 1
-            if max_frames and frame_id > max_frames:
+            frames_processed += 1
+            if max_frames and frames_processed >= max_frames:
                 logger.info("Reached max frames (%d). Exiting pipeline loop.", max_frames)
                 break
 
@@ -432,6 +595,60 @@ def run_pipeline(source, cfg: dict, evaluate: bool = False, max_frames: Optional
             if audio_instr:
                 audio_guidance.speak(audio_instr)
 
+            # ── Stage 8c: Fine-Grained Structured Navigation State ─────
+            frame_state = build_stage_a_frame_state(
+                frame_id=frame_id,
+                timestamp=now_ts,
+                camera_id="PRIMARY_CAM",
+                spatial_entities=spatial_entities,
+                tracks=tracks,
+                freespace_result=freespace_result,
+                spatial_map=spatial_map,
+                wall_proximity=wall_proximity,
+                geometry_3d_result=geometry_3d_result,
+                candidates=candidates,
+                decision=decision,
+                active_conflicts=active_conflicts,
+                corridor_support=corridor_support,
+                stability=stability,
+            )
+
+            # ── Stage 8d: Persistent Scene Memory & Temporal Understanding ─
+            frame_state.scene_memory = scene_memory_manager.update(
+                frame_state=frame_state,
+                spatial_map=spatial_map,
+            )
+
+            # ── Stage 8e: Goal Grounding, Planning & Adaptive Replanning ───
+            decision, goal_nav_state = goal_navigation_manager.update(
+                frame_id=frame_id,
+                timestamp=now_ts,
+                candidates=candidates,
+                baseline_decision=decision,
+                scene_memory=frame_state.scene_memory,
+                corridor_support=corridor_support,
+                wall_proximity=wall_proximity,
+            )
+            frame_state.goal_navigation = goal_nav_state
+            if goal_nav_state is not None:
+                frame_state.decision.command = decision.command
+                frame_state.decision.decision = decision.decision
+                frame_state.decision.reason = decision.reason
+                frame_state.decision.recommended_direction = decision.recommended_direction
+                frame_state.decision.selected_path_direction = decision.selected_path_direction
+                if hasattr(decision, "is_stop"):
+                    frame_state.decision.is_stop = decision.is_stop
+                if hasattr(decision, "score"):
+                    frame_state.decision.score = decision.score
+                if hasattr(decision, "clearance"):
+                    frame_state.decision.clearance = decision.clearance
+                if hasattr(frame_state, "paths") and frame_state.paths is not None:
+                    frame_state.paths.selected_direction = decision.selected_path_direction
+                    frame_state.paths.selected_score = decision.score
+                    frame_state.paths.selected_clearance = decision.clearance
+                    for cp in getattr(frame_state.paths, "candidates", []):
+                        cp.is_selected = (cp.direction == decision.selected_path_direction)
+
             # ── FPS ───────────────────────────────────────────────────
             fps = fps_estimate
             total_ms = (time.perf_counter() - t_frame) * 1000.0
@@ -448,7 +665,25 @@ def run_pipeline(source, cfg: dict, evaluate: bool = False, max_frames: Optional
                 dynamic_conflicts=active_conflicts,
                 wall_proximity=wall_proximity,
                 geometry_3d_result=geometry_3d_result,
+                frame_state=frame_state,
             )
+
+            if video_writer is not None:
+                video_writer.write(composite)
+
+            if frame_callback is not None:
+                try:
+                    frame_callback(frame_id, composite, frame_state)
+                except TypeError:
+                    try:
+                        frame_callback(frame_id, composite)
+                    except TypeError:
+                        frame_callback(composite)
+
+            if save_snapshot and frame_id == 25:
+                cv2.imwrite(save_snapshot, composite)
+                logger.info("Saved snapshot to %s", save_snapshot)
+
             key = renderer.show(composite)
             if key == ord("q"):
                 break
@@ -464,6 +699,7 @@ def run_pipeline(source, cfg: dict, evaluate: bool = False, max_frames: Optional
                 tracker_serializer=tracker.to_dict_list,
                 scorer_serializer=scorer.to_dict_list,
                 decision_serializer=decision_maker.to_dict,
+                frame_state=frame_state,
                 extra={
                     "dynamic_conflicts": len(active_conflicts),
                     "audio_instruction": audio_instr.text if audio_instr else None,
@@ -512,9 +748,14 @@ def run_pipeline(source, cfg: dict, evaluate: bool = False, max_frames: Optional
     finally:
         camera.release()
         renderer.destroy()
+        if video_writer is not None:
+            video_writer.release()
         sys_logger.log_event("session_end", {
             "frame_id": frame_id,
             "failure_summary": fail_detect.get_summary(),
+            "output_video": str(video_writer.output_path) if video_writer and video_writer.is_valid else None,
+            "scene_memory": {"total_remembered_entities": len(scene_memory_manager.entities)},
+            "goal_navigation": goal_navigation_manager.get_summary() if goal_navigation_manager else None,
         })
         sys_logger.close()
         if metrics:
@@ -525,8 +766,19 @@ def run_pipeline(source, cfg: dict, evaluate: bool = False, max_frames: Optional
             torch.cuda.empty_cache()
         except Exception:
             pass
+        if save_snapshot and not Path(save_snapshot).exists() and composite is not None:
+            cv2.imwrite(save_snapshot, composite)
+            logger.info("Saved exit snapshot to %s", save_snapshot)
+        if video_writer and video_writer.is_valid:
+            print("\n" + "=" * 60)
+            print("Stage A pipeline complete.")
+            print(f"Frames processed: {frame_id}")
+            print(f"Output video: {video_writer.output_path}")
+            print("=" * 60 + "\n", flush=True)
+            logger.info("Output video: %s (%d bytes)", video_writer.output_path, video_writer.file_size_bytes)
         logger.info("Session done. %d frames. Failure summary: %s",
                     frame_id, fail_detect.get_summary())
+        return renderer.last_frame
 
 
 # ---------------------------------------------------------------------------
@@ -588,9 +840,13 @@ def run_dual_pipeline(
     cfg: dict,
     evaluate: bool = False,
     max_frames: Optional[int] = None,
+    start_frame: int = 0,
     save_snapshot: Optional[str] = None,
     loop: bool = False,
-) -> None:
+    frame_callback: Optional[Callable] = None,
+    save_video: Optional[Union[bool, str, Path]] = True,
+    goal: Optional[Any] = None,
+) -> Optional[np.ndarray]:
     """
     Executes the Dual-Primary Camera Navigation Pipeline:
       CAM0: Left Primary camera (yaw -17.5 deg, FOV [-50 deg, +15 deg])
@@ -615,7 +871,11 @@ def run_dual_pipeline(
     from navigation.camera_observation import CameraModel, CameraObservation, MultiCameraEntityState
     from navigation.camera_handover import PredictiveHandoverManager, HandoverMode, HandoverState
     from navigation.multi_camera_support import MultiCameraSupportGate
+    from navigation.frame_state import build_stage_b_frame_state
+    from navigation.scene_memory import SceneMemoryManager
+    from navigation.goal_navigation import GoalNavigationManager, NavigationGoal, GoalType
     from visualization.renderer import Renderer
+    from visualization.video_writer import NavigationVideoWriter
     from system_logging.logger import SystemLogger
     from failure_analysis.detector import FailureDetector
     from evaluation.metrics import MetricsCollector
@@ -691,6 +951,30 @@ def run_dual_pipeline(
     fail_detect = FailureDetector(cfg)
     metrics = MetricsCollector(session_dir=sys_logger.get_session_dir()) if evaluate else None
     fps_stats = _FPSStats(window=30)
+    scene_memory_manager = SceneMemoryManager(cfg)
+    goal_navigation_manager = GoalNavigationManager(cfg, goal=goal)
+
+    # Output video writer for Stage B dual-camera pipeline
+    out_cfg = cfg.get("outputs", {})
+    output_dir = Path(out_cfg.get("output_dir", "outputs"))
+    video_writer: Optional[NavigationVideoWriter] = None
+
+    if save_video:
+        if isinstance(save_video, (str, Path)):
+            video_output_path = Path(save_video).resolve()
+        else:
+            video_output_path = (output_dir / f"stage_b_{session_id}.mp4").resolve()
+
+        cfg_fps = out_cfg.get("video_fps")
+        source_fps = cam0.get_fps() if hasattr(cam0, "get_fps") else 30.0
+        target_fps = float(cfg_fps) if cfg_fps else (source_fps if 10.0 <= source_fps <= 120.0 else 30.0)
+        codec = str(out_cfg.get("video_codec", "mp4v"))
+
+        video_writer = NavigationVideoWriter(
+            output_path=video_output_path,
+            fps=target_fps,
+            codec=codec,
+        )
 
     entity_states: dict[int, MultiCameraEntityState] = {}
     next_global_id = 1
@@ -698,6 +982,14 @@ def run_dual_pipeline(
     cam1_track_map: dict[int, int] = {}  # track_id -> global_id
 
     frame_id = 0
+    if start_frame > 0:
+        if hasattr(cam0, "seek"):
+            cam0.seek(start_frame)
+        if hasattr(cam1, "seek"):
+            cam1.seek(start_frame)
+        frame_id = start_frame
+    frames_processed = 0
+
     depth_skip = int(cfg.get("depth", {}).get("skip_frames", 4))
     _last_depth0 = None
     _last_depth1 = None
@@ -735,7 +1027,8 @@ def run_dual_pipeline(
                 break
 
             frame_id += 1
-            if max_frames and frame_id > max_frames:
+            frames_processed += 1
+            if max_frames and frames_processed >= max_frames:
                 logger.info("Reached max frames (%d). Exiting dual loop.", max_frames)
                 break
 
@@ -921,6 +1214,7 @@ def run_dual_pipeline(
                 depth_estimator=depth_estimator,
                 frame_w=W0,
                 frame_h=H0,
+                camera_id="CAM0",
             )
             for e in se0:
                 e.relative_bearing -= 17.5  # shift from CAM0 optical axis to wearer center
@@ -931,6 +1225,7 @@ def run_dual_pipeline(
                 depth_estimator=depth_estimator,
                 frame_w=W1,
                 frame_h=H1,
+                camera_id="CAM1",
             )
             for e in se1:
                 e.relative_bearing += 17.5  # shift from CAM1 optical axis to wearer center
@@ -959,6 +1254,62 @@ def run_dual_pipeline(
                 primary_camera_id="CAM0",
             )
 
+            # ── Stage 8c: Fine-Grained Structured Navigation State (Stage B) ─────
+            frame_state = build_stage_b_frame_state(
+                frame_id=frame_id,
+                timestamp=now_ts,
+                spatial_entities=spatial_entities,
+                entity_states=entity_states,
+                associations=matched,
+                obs0_list=obs0_list,
+                obs1_list=obs1_list,
+                handover_mgr=handover_mgr,
+                spatial_map=spatial_map,
+                wall_proximity=wall_proximity,
+                geometry_3d_result=geom_3d,
+                candidates=candidates,
+                decision=decision,
+                corridor_support=corridor_support,
+                stability=decision_maker.get_stability_metrics(),
+            )
+
+            # ── Stage 8d: Persistent Scene Memory & Temporal Understanding (Stage B) ─
+            frame_state.scene_memory = scene_memory_manager.update(
+                frame_state=frame_state,
+                spatial_map=spatial_map,
+                entity_states=entity_states,
+            )
+
+            # ── Stage 8e: Goal Grounding, Planning & Adaptive Replanning (Stage B) ─
+            decision, goal_nav_state = goal_navigation_manager.update(
+                frame_id=frame_id,
+                timestamp=now_ts,
+                candidates=candidates,
+                baseline_decision=decision,
+                scene_memory=frame_state.scene_memory,
+                corridor_support=corridor_support,
+                wall_proximity=wall_proximity,
+            )
+            frame_state.goal_navigation = goal_nav_state
+            if goal_nav_state is not None:
+                frame_state.decision.command = decision.command
+                frame_state.decision.decision = decision.decision
+                frame_state.decision.reason = decision.reason
+                frame_state.decision.recommended_direction = decision.recommended_direction
+                frame_state.decision.selected_path_direction = decision.selected_path_direction
+                if hasattr(decision, "is_stop"):
+                    frame_state.decision.is_stop = decision.is_stop
+                if hasattr(decision, "score"):
+                    frame_state.decision.score = decision.score
+                if hasattr(decision, "clearance"):
+                    frame_state.decision.clearance = decision.clearance
+                if hasattr(frame_state, "paths") and frame_state.paths is not None:
+                    frame_state.paths.selected_direction = decision.selected_path_direction
+                    frame_state.paths.selected_score = decision.score
+                    frame_state.paths.selected_clearance = decision.clearance
+                    for cp in getattr(frame_state.paths, "candidates", []):
+                        cp.is_selected = (cp.direction == decision.selected_path_direction)
+
             fps = fps_stats.tick()
             total_ms = (time.perf_counter() - t0_frame) * 1000.0
 
@@ -983,11 +1334,48 @@ def run_dual_pipeline(
                 spatial_map=spatial_map,
                 geometry_3d_result=geom_3d,
                 wall_proximity=wall_proximity,
+                frame_state=frame_state,
             )
+
+            if video_writer is not None:
+                video_writer.write(composite)
+
+            if frame_callback is not None:
+                try:
+                    frame_callback(frame_id, composite, frame_state)
+                except TypeError:
+                    try:
+                        frame_callback(frame_id, composite)
+                    except TypeError:
+                        frame_callback(composite)
 
             if save_snapshot and frame_id == 25:
                 cv2.imwrite(save_snapshot, composite)
                 logger.info("Saved snapshot to %s", save_snapshot)
+
+            # System logger recording
+            sys_logger.log_frame(
+                frame_id=frame_id,
+                fps=fps,
+                latency_ms=total_ms,
+                detection_result=dr0,
+                tracks=tr0,
+                depth_result=dpr0,
+                freespace_result=fs0,
+                candidates=candidates,
+                decision=decision,
+                stability_metrics=decision_maker.get_stability_metrics(),
+                detector_serializer=detector.to_dict,
+                tracker_serializer=tracker0.to_dict_list,
+                scorer_serializer=scorer.to_dict_list,
+                decision_serializer=decision_maker.to_dict,
+                frame_state=frame_state,
+                extra={
+                    "stage": "STAGE_B",
+                    "responsible_camera": frame_state.multi_camera.responsible_camera if frame_state.multi_camera else "CAM0",
+                    "overlap_state": frame_state.multi_camera.overlap_state if frame_state.multi_camera else "NO_TARGET",
+                },
+            )
 
             key = renderer.show(composite)
             if key == ord("q"):
@@ -1000,10 +1388,34 @@ def run_dual_pipeline(
         cam0.release()
         cam1.release()
         renderer.destroy()
+        if video_writer is not None:
+            video_writer.release()
+        sys_logger.log_event("session_end", {
+            "frame_id": frame_id,
+            "failure_summary": fail_detect.get_summary(),
+            "output_video": str(video_writer.output_path) if video_writer and video_writer.is_valid else None,
+            "scene_memory": {"total_remembered_entities": len(scene_memory_manager.entities)},
+            "goal_navigation": goal_navigation_manager.get_summary() if goal_navigation_manager else None,
+        })
+        sys_logger.close()
+        # Free CUDA cache
+        try:
+            import torch
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
         if save_snapshot and not Path(save_snapshot).exists() and composite is not None:
             cv2.imwrite(save_snapshot, composite)
             logger.info("Saved exit snapshot to %s", save_snapshot)
+        if video_writer and video_writer.is_valid:
+            print("\n" + "=" * 60)
+            print("Stage B pipeline complete.")
+            print(f"Frames processed: {frame_id}")
+            print(f"Output video: {video_writer.output_path}")
+            print("=" * 60 + "\n", flush=True)
+            logger.info("Output video: %s (%d bytes)", video_writer.output_path, video_writer.file_size_bytes)
         logger.info("Dual pipeline complete. Processed %d frames.", frame_id)
+        return renderer.last_frame
 
 
 # ---------------------------------------------------------------------------
@@ -1032,9 +1444,143 @@ def parse_args():
     p.add_argument("--list-scenarios", action="store_true")
     p.add_argument("--max-frames", type=int, default=None,
                    help="Maximum number of frames to run before exiting.")
+    p.add_argument("--start-frame", type=int, default=0,
+                   help="Starting frame index for video file playback (0-based).")
     p.add_argument("--loop", "-l", action="store_true",
                    help="Continuously loop video playback when playing video files.")
+    p.add_argument("--headless", action="store_true",
+                   help="Run headless without interactive OpenCV GUI display windows.")
+    p.add_argument("--device", choices=["cuda", "cpu"], default=None,
+                   help="Override execution device ('cuda' or 'cpu').")
+    p.add_argument("--save-video", action="store_true", default=None,
+                   help="Force saving rendered navigation video to MP4.")
+    p.add_argument("--no-save-video", action="store_true",
+                   help="Disable saving rendered navigation video.")
+    p.add_argument("--output-video", default=None,
+                   help="Custom output file path for rendered MP4 video.")
+    p.add_argument("--output-dir", default=None,
+                   help="Custom directory to store output videos.")
+
+    # Phase 3 Goal Navigation CLI options
+    p.add_argument("--goal-type", choices=["semantic", "direction", "spatial", "semantic_target", "directional", "spatial_target"], default=None,
+                   help="Goal type: 'semantic' (target category), 'direction' (relative heading/direction), 'spatial' (coordinate target).")
+    p.add_argument("--goal-category", default=None,
+                   help="Target object class/category for semantic goal (e.g. 'door', 'chair', 'person', 'bottle').")
+    p.add_argument("--goal-direction", default=None,
+                   help="Directional target: 'left', 'right', 'straight', 'forward', 'slight_left', 'slight_right', etc.")
+    p.add_argument("--goal-bearing", type=float, default=None,
+                   help="Relative bearing in degrees for directional goal (e.g. -25.0 for left, 20.0 for right).")
+    p.add_argument("--goal-coords", nargs="+", type=float, default=None,
+                   help="Spatial coordinate target [x, y] or [x, y, z]. Note: relative depth systems reject unsupported metric coordinates.")
+    p.add_argument("--goal-file", default=None,
+                   help="Path to a JSON file containing a structured NavigationGoal specification.")
     return p.parse_args()
+
+
+def resolve_navigation_goal(args, cfg: dict) -> Optional[Any]:
+    """
+    Parses and constructs an active NavigationGoal from CLI arguments or configuration.
+    Returns None if no goal is specified (preserving baseline navigation).
+    Raises ValueError on invalid specifications.
+    """
+    import json
+    from navigation.goal_navigation import NavigationGoal, GoalType, GoalStatus, FeasibilityStatus
+
+    # 1. Load from file if specified
+    if getattr(args, "goal_file", None):
+        g_path = Path(args.goal_file)
+        if not g_path.exists():
+            raise FileNotFoundError(f"Goal file not found: {g_path}")
+        with open(g_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return NavigationGoal.from_dict(data)
+
+    # 2. CLI flags
+    goal_type_str = getattr(args, "goal_type", None)
+    goal_category = getattr(args, "goal_category", None)
+    goal_direction = getattr(args, "goal_direction", None)
+    goal_bearing = getattr(args, "goal_bearing", None)
+    goal_coords = getattr(args, "goal_coords", None)
+
+    # Auto-infer type if category or direction supplied without explicit type
+    if not goal_type_str:
+        if goal_category:
+            goal_type_str = "semantic"
+        elif goal_direction or goal_bearing is not None:
+            goal_type_str = "direction"
+        elif goal_coords:
+            goal_type_str = "spatial"
+
+    if not goal_type_str:
+        # Check config for default goal
+        default_goal_cfg = cfg.get("goal_navigation", {}).get("default_goal", None)
+        if default_goal_cfg and isinstance(default_goal_cfg, dict):
+            return NavigationGoal.from_dict(default_goal_cfg)
+        return None
+
+    # Merge constraints from config
+    gn_cfg = cfg.get("goal_navigation", {})
+    constraints = {
+        "prefer_traversable_route": gn_cfg.get("prefer_traversable_route", True),
+        "avoid_known_hazards": gn_cfg.get("avoid_known_hazards", True),
+        "arrival_distance_m": gn_cfg.get("arrival_distance_m", 1.0),
+        "arrival_depth_threshold": gn_cfg.get("arrival_depth_threshold", 0.25),
+        "w_goal": gn_cfg.get("w_goal", 0.35),
+        "replan_hysteresis": gn_cfg.get("replan_hysteresis", 0.08),
+    }
+
+    gt_norm = goal_type_str.lower().strip()
+    if gt_norm in ("semantic", "semantic_target"):
+        if not goal_category:
+            raise ValueError("Semantic goal requires --goal-category (e.g. --goal-category door)")
+        return NavigationGoal(
+            goal_id=f"goal_sem_{goal_category.lower()}",
+            goal_type=GoalType.SEMANTIC_TARGET,
+            target_category=goal_category.strip(),
+            status=GoalStatus.UNRESOLVED,
+            feasibility_status=FeasibilityStatus.UNKNOWN_REACHABILITY,
+            reason=f"Awaiting scene memory grounding for category '{goal_category}'",
+            constraints=constraints,
+        )
+    elif gt_norm in ("direction", "directional"):
+        if goal_direction is None and goal_bearing is None:
+            raise ValueError("Directional goal requires --goal-direction (e.g. left) or --goal-bearing (e.g. -25.0)")
+        bearing = goal_bearing
+        dir_name = goal_direction.upper() if goal_direction else None
+        if bearing is None and dir_name:
+            dir_map = {
+                "LEFT": -30.0,
+                "SLIGHT_LEFT": -15.0,
+                "STRAIGHT": 0.0,
+                "FORWARD": 0.0,
+                "SLIGHT_RIGHT": 15.0,
+                "RIGHT": 30.0,
+            }
+            bearing = dir_map.get(dir_name, 0.0)
+        return NavigationGoal(
+            goal_id=f"goal_dir_{dir_name or int(bearing or 0)}",
+            goal_type=GoalType.DIRECTIONAL,
+            target_direction=dir_name,
+            target_bearing_deg=bearing,
+            status=GoalStatus.RESOLVED,
+            feasibility_status=FeasibilityStatus.ROUTE_AVAILABLE,
+            reason="Directional bearing goal initialized",
+            constraints=constraints,
+        )
+    elif gt_norm in ("spatial", "spatial_target"):
+        if not goal_coords or len(goal_coords) < 2:
+            raise ValueError("Spatial goal requires --goal-coords X Y [in meters]")
+        return NavigationGoal(
+            goal_id="goal_spatial",
+            goal_type=GoalType.SPATIAL_TARGET,
+            target_spatial_coords=[float(c) for c in goal_coords],
+            status=GoalStatus.UNRESOLVED,
+            feasibility_status=FeasibilityStatus.UNKNOWN_REACHABILITY,
+            reason="Awaiting metric coordinate validation",
+            constraints=constraints,
+        )
+    else:
+        raise ValueError(f"Unsupported goal type: '{goal_type_str}'. Supported types: semantic, direction, spatial")
 
 
 def main():
@@ -1046,16 +1592,48 @@ def main():
         return
 
     cfg = load_config(args.config)
+
+    # Set headless mode if requested via CLI
+    if args.headless:
+        cfg.setdefault("visualization", {})["headless"] = True
+
+    # Custom output directory override
+    if args.output_dir:
+        cfg.setdefault("outputs", {})["output_dir"] = args.output_dir
+
+    # Resolve save_video preference
+    if args.no_save_video:
+        save_video_dual = False
+        save_video_stage_a = False
+    elif args.output_video:
+        save_video_dual = args.output_video
+        save_video_stage_a = args.output_video
+    elif args.save_video is not None:
+        save_video_dual = args.save_video
+        save_video_stage_a = args.save_video
+    else:
+        save_video_dual = cfg.get("outputs", {}).get("save_video_dual", True)
+        save_video_stage_a = cfg.get("outputs", {}).get("save_video_stage_a", False)
+
+    # Central device resolution and synchronization
+    resolve_compute_device(cfg, force_device=args.device)
     setup_gpu(cfg)
+
+    # Resolve active navigation goal
+    active_goal = resolve_navigation_goal(args, cfg)
+    if active_goal:
+        logger.info("Active Navigation Goal configured: %s (Type: %s, Category: %s, Direction: %s)",
+                    active_goal.goal_id, active_goal.goal_type.value, active_goal.target_category, active_goal.target_direction)
 
     # 1. Dual-camera mode
     if args.dual_sources or args.dual:
         if args.dual_sources:
-            src0, src1 = args.dual_sources
+            src0 = resolve_path(args.dual_sources[0])
+            src1 = resolve_path(args.dual_sources[1])
         else:
             dual_cfg = cfg.get("dual_camera", {})
-            src0 = dual_cfg.get("cam0", {}).get("source", r"D:\orca\videos\Dual\LEFT CAMERA.mp4")
-            src1 = dual_cfg.get("cam1", {}).get("source", r"D:\orca\videos\Dual\RIGHT CAMERA.mp4")
+            src0 = resolve_path(dual_cfg.get("cam0", {}).get("source", "videos/Dual/LEFT CAMERA.mp4"))
+            src1 = resolve_path(dual_cfg.get("cam1", {}).get("source", "videos/Dual/RIGHT CAMERA.mp4"))
 
         run_dual_pipeline(
             source0=src0,
@@ -1063,23 +1641,24 @@ def main():
             cfg=cfg,
             evaluate=args.evaluate,
             max_frames=args.max_frames,
+            start_frame=args.start_frame,
             save_snapshot=args.save_snapshot,
             loop=args.loop,
+            save_video=save_video_dual,
+            goal=active_goal,
         )
         return
 
     # 2. Single-camera mode
-    default_test_video = Path(r"D:\orca\videos\WhatsApp Video 2026-09-16 at 7.37.26 PM.mp4")
     if args.source is not None:
-        source = args.source
-    elif default_test_video.exists():
-        source = str(default_test_video)
-        logger.info("Using default local test video: %s", source)
+        source = resolve_path(args.source)
     else:
-        source = cfg.get("camera", {}).get("source", 0)
+        cfg_source = cfg.get("camera", {}).get("source", "videos/WhatsApp Video 2026-09-16 at 7.37.26 PM.mp4")
+        source = resolve_path(cfg_source)
 
     try:
-        source = int(source)
+        if isinstance(source, str) and source.strip().isdigit():
+            source = int(source.strip())
     except (ValueError, TypeError):
         pass
 
@@ -1088,7 +1667,16 @@ def main():
     if args.benchmark:
         run_benchmark(source, cfg)
     else:
-        run_pipeline(source, cfg, evaluate=args.evaluate, max_frames=args.max_frames)
+        run_pipeline(
+            source,
+            cfg,
+            evaluate=args.evaluate,
+            max_frames=args.max_frames,
+            start_frame=args.start_frame,
+            save_snapshot=args.save_snapshot,
+            save_video=save_video_stage_a,
+            goal=active_goal,
+        )
 
 
 if __name__ == "__main__":

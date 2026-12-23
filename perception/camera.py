@@ -17,6 +17,7 @@ import io
 import logging
 import time
 import threading
+from pathlib import Path
 from typing import Optional, Tuple, Union
 
 import cv2
@@ -220,6 +221,21 @@ class CameraSource:
     """
 
     def __init__(self, source: Union[int, str], cfg: dict) -> None:
+        # Normalize numeric string source to int (e.g. "0" -> 0 for webcam index)
+        if isinstance(source, str) and source.strip().isdigit():
+            source = int(source.strip())
+
+        # Resolve relative video file path against project root if not found in cwd
+        if isinstance(source, str) and not (
+            source.startswith("http://") or source.startswith("https://") or source.startswith("rtsp://")
+        ):
+            src_path = Path(source)
+            if not src_path.is_absolute() and not src_path.exists():
+                project_root = Path(__file__).resolve().parent.parent
+                candidate = project_root / src_path
+                if candidate.exists():
+                    source = str(candidate)
+
         self.source = source
         self.cfg = cfg
         self.width: int = cfg.get("width", 640)
@@ -228,8 +244,12 @@ class CameraSource:
         self.reconnect_attempts: int = cfg.get("reconnect_attempts", 5)
         self.reconnect_delay: float = cfg.get("reconnect_delay_s", 1.0)
 
-        self.is_file: bool = isinstance(source, str) and not source.startswith("http")
-        self.is_ip_cam: bool = isinstance(source, str) and source.startswith("http")
+        self.is_file: bool = isinstance(source, str) and not (
+            source.startswith("http://") or source.startswith("https://") or source.startswith("rtsp://")
+        )
+        self.is_ip_cam: bool = isinstance(source, str) and (
+            source.startswith("http://") or source.startswith("https://") or source.startswith("rtsp://")
+        )
         self.is_webcam: bool = isinstance(source, int)
 
         self.cap: Optional[cv2.VideoCapture] = None
@@ -325,6 +345,23 @@ class CameraSource:
 
     def get_resolution(self) -> Tuple[int, int]:
         return self.width, self.height
+
+    def seek(self, frame_idx: int) -> bool:
+        """
+        Seek video file source to specific 0-based frame index.
+        Returns True if seek succeeded, False otherwise.
+        """
+        if not self.is_file or self.cap is None:
+            return False
+        target_f = max(0, int(frame_idx))
+        if self.total_frames > 0 and target_f >= self.total_frames:
+            logger.warning("Requested seek frame %d exceeds total frames %d", target_f, self.total_frames)
+            return False
+        success = self.cap.set(cv2.CAP_PROP_POS_FRAMES, target_f)
+        if success:
+            self.frame_count = target_f
+            logger.info("Seeked video source to frame %d", target_f)
+        return success
 
     # ------------------------------------------------------------------
     # Internal helpers

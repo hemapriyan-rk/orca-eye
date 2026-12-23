@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.abspath("."))
 import cv2
 import numpy as np
 
-from main import load_config, setup_gpu
+from main import load_config, setup_gpu, resolve_compute_device, resolve_path
 from perception.calibration import CameraCalibration
 from perception.camera import CameraSource
 from perception.depth import DepthEstimator
@@ -43,7 +43,7 @@ from navigation.spatial_map import SpatialMap
 
 
 def evaluate_real_video(
-    video_path: str = r"D:\orca\videos\WhatsApp Video 2026-09-16 at 7.37.26 PM.mp4",
+    video_path: str = "videos/WhatsApp Video 2026-09-16 at 7.37.26 PM.mp4",
     max_frames: int = 120,
     output_csv: str = "evaluation/results/real_video_results.csv",
 ) -> Dict:
@@ -53,7 +53,9 @@ def evaluate_real_video(
 
     Path(output_csv).parent.mkdir(parents=True, exist_ok=True)
     cfg = load_config("config.yaml")
+    resolve_compute_device(cfg)
     setup_gpu(cfg)
+    video_path = str(resolve_path(video_path))
 
     cam = CameraSource(video_path, cfg.get("camera", {}))
     W, H = cam.get_resolution()

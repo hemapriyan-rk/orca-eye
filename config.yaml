@@ -10,10 +10,10 @@
 # Camera / Video Source
 # -----------------------------------------------------------------------------
 camera:
-  # Test video file:  "D:/orca/videos/WhatsApp Video 2026-09-16 at 7.37.26 PM.mp4"
+  # Test video file:  "videos/WhatsApp Video 2026-09-16 at 7.37.26 PM.mp4"
   # Wi-Fi IP Webcam:  "http://10.234.182.115:8080/video"
   # Local webcam:     0
-  source: "D:/orca/videos/WhatsApp Video 2026-09-16 at 7.37.26 PM.mp4"
+  source: "videos/WhatsApp Video 2026-09-16 at 7.37.26 PM.mp4"
   width: 640
   height: 480
   fps_target: 30
@@ -66,13 +66,19 @@ detection:
     - "barrier"
     - "cabinetry"
     - "cart"
+    - "window"
+    - "man"
+    - "woman"
   low_confidence_threshold: 0.25
   # Class-specific confidence thresholds (resolved at runtime by class name)
   class_conf_by_name:
     person: 0.38
+    man: 0.35
+    woman: 0.35
     wall: 0.30          # lower thresh — walls are safety-critical
     waste container: 0.30
     door: 0.32
+    window: 0.28
     stairs: 0.32
     car: 0.42
   # Box size bounds
@@ -234,23 +240,25 @@ stage_a:
     use_soft_quality: true      # True: continuous soft Gaussian tracking quality q_BR weighting
 
 # -----------------------------------------------------------------------------
-# Stage B: Two-Camera Predictive Perceptual Handover
+# Stage B: Dual-Camera Configuration (Both Primary Cameras, Center Overlap)
 # -----------------------------------------------------------------------------
 dual_camera:
-  enabled: false              # set true or pass --dual-sources to activate
+  enabled: false              # set true or pass --dual / --dual-sources to activate
   cam0:
     id: "CAM0"
-    source: "D:/orca/videos/Dual/LEFT CAMERA.mp4"
+    role: "primary_left"
+    source: "videos/Dual/LEFT CAMERA.mp4"
+    yaw_deg: -17.5              # Left primary (covers -50 deg to +15 deg)
     hfov_deg: 65.0
-    yaw_deg: 0.0
-    role: "primary"
   cam1:
     id: "CAM1"
-    source: "D:/orca/videos/Dual/RIGHT CAMERA.mp4"
+    role: "primary_right"
+    source: "videos/Dual/RIGHT CAMERA.mp4"
+    yaw_deg: 17.5               # Right primary (covers -15 deg to +50 deg)
     hfov_deg: 65.0
-    yaw_deg: 50.0
-    role: "secondary"
-  overlap_zone_deg: [17.5, 32.5]  # [50 - 65/2, 65/2] = [17.5, 32.5], 15 deg width
+  overlap:
+    min_deg: -15.0              # Center overlap region: [-15 deg, +15 deg]
+    max_deg: 15.0
   handover:
     tau_release: 0.30           # Primary FOV release threshold
     tau_acquire: 0.25           # Secondary FOV acquire threshold
@@ -277,11 +285,13 @@ commands:
 visualization:
   window_name: "ORCA EYE - Research Prototype"
   layout: "auto"              # "auto" (1x4 for portrait, 2x2 for landscape), "horizontal", or "grid"
+  headless: false             # set true or pass --headless for display-free execution (Kaggle/Linux)
   show_depth: true
   show_freespace: true
   show_grid: true
   show_paths: true
   show_metrics: true
+  show_structured_overlay: true # set true to render compact FrameState diagnostic overlay
   # Colors (BGR)
   colors:
     free: [0, 200, 0]
@@ -323,6 +333,49 @@ logging:
   max_log_size_mb: 500        # rotate log after this size
 
 # -----------------------------------------------------------------------------
+# Outputs (Rendered Navigation Video & Artifacts)
+# -----------------------------------------------------------------------------
+outputs:
+  output_dir: "outputs"
+  save_video_dual: true       # automatically save MP4 video for Stage B dual-camera pipeline
+  save_video_stage_a: false   # off by default for Stage A single-camera unless requested
+  video_codec: "mp4v"         # default mp4v codec
+  video_fps: null             # null = auto-derive from camera source (e.g. 60 or 30 fps)
+
+# -----------------------------------------------------------------------------
+# Persistent Scene Memory & Temporal Scene Understanding
+# -----------------------------------------------------------------------------
+scene_memory:
+  enabled: true
+  min_observations_to_active: 3   # consecutive observations before promotion to ACTIVE
+  occluded_max_frames: 10         # frames unobserved before moving from OCCLUDED to STALE
+  stale_after_frames: 20          # frames before entity evidence is marked STALE
+  retention_max_frames: 45        # total frames unobserved before FORGOTTEN and purged
+  spatial_decay_factor: 0.95      # decay multiplier per frame for unobserved spatial memory cells
+  spatial_stale_frames: 15        # frames before unobserved spatial cell is marked STALE
+  max_bearing_match_diff_deg: 18.0 # max bearing difference (deg) for candidate re-association
+  max_depth_match_diff: 0.30      # max relative depth difference for candidate re-association
+  max_history_len: 10             # maximum observation history snapshots per entity
+  max_remembered_entities: 50     # maximum entities retained in memory store
+  diagnostic_hud: true            # show compact memory telemetry badge in renderer
+
+# -----------------------------------------------------------------------------
+# Goal Grounding, Goal-Conditioned Navigation, and Adaptive Replanning
+# -----------------------------------------------------------------------------
+goal_navigation:
+  enabled: false                  # enabled when goal is provided via CLI or config
+  w_goal: 0.35                   # goal progress weight in [0, 1] for candidate scoring
+  replan_hysteresis: 0.08        # score improvement margin required to switch routes
+  arrival_distance_m: 1.2        # ground plane distance threshold for goal arrival (meters)
+  arrival_depth_threshold: 0.45  # relative depth threshold for visual goal arrival (near-field)
+  arrival_bearing_margin_deg: 25.0 # maximum bearing angle for frontal approach confirmation (deg)
+  arrival_bbox_ratio: 0.20       # minimum bounding box height fraction of frame for prominence
+  min_arrival_confirmations: 3   # consecutive frames of confirmed proximity required before declaring reached
+  min_observations_to_ground: 2  # consecutive observations before resolving semantic target
+  ambiguity_bearing_margin_deg: 12.0 # minimum bearing difference to flag target ambiguity
+  auto_complete_directional: false # whether directional goals automatically complete after N frames
+
+# -----------------------------------------------------------------------------
 # Failure Detection Thresholds
 # -----------------------------------------------------------------------------
 failure_detection:
@@ -361,28 +414,3 @@ evaluation:
   # Ground-truth annotation format (future; placeholder)
   gt_format: "none"
 
-# -----------------------------------------------------------------------------
-# Dual-Camera Configuration (Both Primary Cameras, Center Overlap)
-# -----------------------------------------------------------------------------
-dual_camera:
-  enabled: true
-  cam0:
-    id: "CAM0"
-    role: "primary_left"
-    source: "D:\\orca\\videos\\Dual\\LEFT CAMERA.mp4"
-    yaw_deg: -17.5              # Left primary (covers -50 deg to +15 deg)
-    hfov_deg: 65.0
-  cam1:
-    id: "CAM1"
-    role: "primary_right"
-    source: "D:\\orca\\videos\\Dual\\RIGHT CAMERA.mp4"
-    yaw_deg: 17.5               # Right primary (covers -15 deg to +50 deg)
-    hfov_deg: 65.0
-  overlap:
-    min_deg: -15.0              # Center overlap region: [-15 deg, +15 deg]
-    max_deg: 15.0
-  handover:
-    tau_release: 0.30
-    tau_acquire: 0.25
-    tau_assoc: 0.70
-    min_dwell_time_s: 0.50
